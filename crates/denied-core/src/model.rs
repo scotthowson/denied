@@ -101,7 +101,7 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    pub(crate) fn new(verdict: Verdict, summary: impl Into<String>) -> Self {
+    pub fn new(verdict: Verdict, summary: impl Into<String>) -> Self {
         Self {
             verdict,
             summary: summary.into(),

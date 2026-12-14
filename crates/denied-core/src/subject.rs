@@ -1,18 +1,56 @@
 use std::fmt;
 
-/// The identity whose access is being diagnosed.
+use crate::idmap::IdMap;
+use crate::procfs::ProcStatus;
+
+/// The identity whose access is being diagnosed. All IDs are host IDs.
 #[derive(Debug, Clone)]
 pub struct Subject {
     pub uid: u32,
     pub gid: u32,
     /// Supplementary groups.
     pub groups: Vec<u32>,
+    /// How to refer to this identity in a sentence.
     pub name: String,
+    pub privilege: Privilege,
     /// True when this is the calling process's own identity, in which case
     /// the credentials are the live ones rather than the user database's.
     pub is_current: bool,
+    /// Set when the identity belongs to a process inside a container.
+    pub in_container: bool,
     /// Things worth telling the user about this identity.
     pub notes: Vec<String>,
+}
+
+/// Capabilities that let a process ignore permission bits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Privilege {
+    /// CAP_DAC_OVERRIDE: bypass read, write and directory search checks.
+    pub dac_override: bool,
+    /// CAP_DAC_READ_SEARCH: bypass read and directory search checks.
+    pub dac_read_search: bool,
+    /// In a user namespace, capabilities only apply to files whose owner and
+    /// group are both mapped into it. `None` means the host namespace.
+    pub scope: Option<(IdMap, IdMap)>,
+}
+
+impl Privilege {
+    /// Root on the host with a full capability set.
+    pub fn host_root() -> Self {
+        Self {
+            dac_override: true,
+            dac_read_search: true,
+            scope: None,
+        }
+    }
+
+    /// Whether these capabilities apply to a file with this owner and group.
+    pub(crate) fn covers(&self, uid: u32, gid: u32) -> bool {
+        match &self.scope {
+            None => true,
+            Some((uids, gids)) => uids.to_inside(uid).is_some() && gids.to_inside(gid).is_some(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -39,6 +77,15 @@ impl Subject {
             .map(|gs| gs.into_iter().map(|g| g.as_raw()).collect())
             .unwrap_or_default();
         let name = user_name(uid);
+        let privilege = match ProcStatus::read(std::process::id()) {
+            Some(status) => Privilege {
+                dac_override: status.dac_override(),
+                dac_read_search: status.dac_read_search(),
+                scope: None,
+            },
+            None if uid == 0 => Privilege::host_root(),
+            None => Privilege::default(),
+        };
 
         // A user added to a group keeps their old group list until they log
         // in again. That is a classic source of "but I'm in the group!".
@@ -61,12 +108,14 @@ impl Subject {
             gid,
             groups,
             name,
+            privilege,
             is_current: true,
+            in_container: false,
             notes,
         }
     }
 
-    /// Look up a user by name or numeric uid.
+    /// Look up a host user by name or numeric uid.
     pub fn lookup(spec: &str) -> Result<Self, SubjectError> {
         let user = match spec.parse::<u32>() {
             Ok(uid) => uzers::get_user_by_uid(uid),
@@ -89,13 +138,29 @@ impl Subject {
             gid,
             groups,
             name,
+            privilege: if user.uid() == 0 {
+                Privilege::host_root()
+            } else {
+                Privilege::default()
+            },
             is_current: false,
+            in_container: false,
             notes: Vec::new(),
         })
     }
 
     pub fn in_group(&self, gid: u32) -> bool {
         self.gid == gid || self.groups.contains(&gid)
+    }
+
+    /// How to name this identity in a `setfacl` argument. A container's user
+    /// names mean nothing on the host, so those are always numeric.
+    pub(crate) fn acl_name(&self) -> String {
+        if self.in_container {
+            self.uid.to_string()
+        } else {
+            self.name.clone()
+        }
     }
 }
 

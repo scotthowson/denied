@@ -38,11 +38,14 @@ No system changes have been made.
 
 ```
 denied [--user NAME|UID] [--access rwx] [--verbose] PATH
+denied --container NAME [--user UID[:GID]] [--access rwx] PATH
 ```
 
 | Option | Meaning |
 | --- | --- |
 | `--user` | Whose access to diagnose. Defaults to you. |
+| `--container` | Treat `PATH` as a path inside this Docker or Podman container. |
+| `--engine` | `docker` or `podman`. Defaults to trying both, in that order. |
 | `--access` | Any of `r`, `w`, `x`. Defaults to `r`. |
 | `--verbose` | Show the evidence for every layer, not only the failing one. |
 
@@ -53,13 +56,45 @@ When you diagnose your own access, `denied` also asks the kernel for the real
 answer and compares. If the kernel refuses and no layer explains it, the
 report says "Unexplained" rather than guessing.
 
+## Containers
+
+```console
+$ denied --container jellyfin /media/movies/film.mkv
+Can uid 1234 in container jellyfin read /media/movies/film.mkv?
+
+  ✓ Container mount           maps to host path /mnt/media/movies/film.mkv
+  ✗ Ownership, mode and ACLs  uid 1234 cannot pass through /mnt/media: that needs x, but the other class grants ---
+  ...
+
+Suggested fix:
+  Group media (gid 990) already has the access. Give it to the container with --group-add 990 (compose: group_add: ["990"]) and recreate it.
+  Or grant only the container's user on the host:
+  sudo setfacl -m u:1234:x /mnt/media
+```
+
+`denied` asks the engine to `inspect` the container, finds the bind mount or
+volume the path lives on, and translates it to the host path. It never runs
+anything inside the container.
+
+The identity comes from the container's real processes in `/proc`, so it
+reflects the user, groups and capabilities actually in effect, including
+user-namespace remapping. By default that is the main process. Images that
+start as root and then drop privileges run their application as a different
+user; `denied` lists those and `--user UID` selects one.
+
+Only the mount source and what lies below it are checked, because a
+container enters the tree at the mount and never walks the host directories
+above it.
+
 ## What it checks today
 
 | Layer | Status |
 | --- | --- |
 | Owner, group and mode bits on every directory in the path | Evaluated |
 | POSIX ACLs, including the mask | Evaluated |
-| Root's bypass of permission bits | Evaluated, assuming full capabilities |
+| Capabilities that bypass permission bits (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`) | Evaluated, including their limits inside a user namespace |
+| Container bind mounts and volumes, including read-only mounts | Evaluated |
+| Container user, groups and user-namespace ID mapping | Evaluated from live processes |
 | Read-only and `noexec` mounts | Evaluated |
 | FUSE mounts without `allow_other` | Evaluated |
 | Immutable and append-only attributes | Evaluated |
@@ -72,13 +107,20 @@ report says "Unexplained" rather than guessing.
 - Diagnosing another user reads the user database, so it cannot see that
   user's live session or any dropped capabilities.
 - Inspecting directories you cannot enter yourself needs `sudo`.
+- Container paths that are not on a host mount (the image's own filesystem
+  and tmpfs mounts) are not inspected.
+- Container users must be numeric; names from the container's `/etc/passwd`
+  are not resolved.
+- Container verdicts are not confirmed against the kernel, since `denied`
+  does not run as the container's user.
+- User-namespace remapping is covered by unit tests only, and Podman has not
+  been tested at all yet.
 - A symlink in the middle of a path is followed, but the directories leading
   to its target are only checked when `denied` can resolve the whole path.
 
 ## Roadmap
 
-1. Containers: `--container NAME` for Docker and Podman, covering bind
-   mounts, the container's user, user-namespace ID mapping and volume labels.
+1. Container image filesystems and tmpfs mounts, and container user names.
 2. SELinux and AppArmor policy evaluation, using the audit log as evidence.
 3. `--process PID` to diagnose a running program with its real credentials,
    capabilities, seccomp filter and systemd sandboxing.

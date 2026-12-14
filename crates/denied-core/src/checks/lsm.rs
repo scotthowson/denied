@@ -29,6 +29,15 @@ impl Check for SeLinux {
             );
         }
 
+        if let Some(container) = &request.container
+            && (container.privileged || container.label_disabled)
+        {
+            return Outcome::new(
+                Verdict::Pass,
+                "label separation is switched off for this container",
+            );
+        }
+
         let mut evidence = vec!["SELinux is enforcing".to_string()];
         let mut buf = [0u8; 512];
         if let Ok(len) = rustix::fs::getxattr(&request.path, "security.selinux", &mut buf[..]) {
@@ -39,12 +48,20 @@ impl Check for SeLinux {
                 label.trim_end_matches('\0')
             ));
         }
-        Outcome::new(
-            Verdict::Unknown,
+        let unlabelled_mount = request
+            .container
+            .as_ref()
+            .and_then(|c| c.mount.as_ref())
+            .is_some_and(|m| !m.mode.split(',').any(|o| o == "z" || o == "Z"));
+        let summary = if unlabelled_mount {
+            "enforcing, and this mount has no :z or :Z option, a frequent cause of container \
+             denials; policy is not evaluated yet, so confirm with: \
+             sudo ausearch -m avc -ts recent"
+        } else {
             "enforcing, and policy evaluation is not implemented yet; \
-             look for a denial with: sudo ausearch -m avc -ts recent",
-        )
-        .evidence(evidence)
+             look for a denial with: sudo ausearch -m avc -ts recent"
+        };
+        Outcome::new(Verdict::Unknown, summary).evidence(evidence)
     }
 }
 

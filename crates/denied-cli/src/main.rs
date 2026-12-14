@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use denied_core::{Access, KernelAnswer, Report, Request, Subject, Verdict, diagnose};
+use denied_core::{
+    Access, ContainerQuery, KernelAnswer, Report, Request, Subject, Verdict, diagnose,
+    resolve_container,
+};
 
 /// Explains why Linux said "Permission denied".
 ///
@@ -16,9 +19,18 @@ struct Cli {
     /// File or directory to diagnose
     path: PathBuf,
 
-    /// User to diagnose, by name or uid [default: you]
+    /// User to diagnose, by name or uid [default: you]. With --container:
+    /// a numeric UID or UID:GID inside it [default: its main process]
     #[arg(short, long)]
     user: Option<String>,
+
+    /// Treat PATH as a path inside this Docker or Podman container
+    #[arg(short, long, value_name = "NAME")]
+    container: Option<String>,
+
+    /// Container engine to ask [default: docker, then podman]
+    #[arg(long, value_name = "ENGINE", requires = "container")]
+    engine: Option<String>,
 
     /// Access to test: any of r, w, x
     #[arg(short, long, default_value = "r", value_parser = Access::parse)]
@@ -38,29 +50,35 @@ macro_rules! outln {
 /// Exit status: 0 access allowed, 1 a cause was found, 2 could not determine.
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let subject = match &cli.user {
-        Some(spec) => match Subject::lookup(spec) {
-            Ok(subject) => subject,
-            Err(e) => {
-                eprintln!("denied: {e}");
-                return ExitCode::from(2);
-            }
-        },
-        None => Subject::current(),
+    let request = match build_request(&cli) {
+        Ok(request) => request,
+        Err(e) => {
+            eprintln!("denied: {e}");
+            return ExitCode::from(2);
+        }
     };
-    let request = Request::new(&cli.path, cli.access, subject);
     let report = diagnose(&request);
     let paint = Paint::new();
     // Buffered so a closed pipe (`denied ... | head`) ends quietly.
     let mut out = String::new();
 
-    outln!(
-        out,
-        "Can {} {} {}?\n",
-        request.subject.name,
-        request.access.describe(),
-        request.path.display()
-    );
+    match &request.container {
+        Some(container) => outln!(
+            out,
+            "Can {} in container {} {} {}?\n",
+            request.subject.name,
+            container.name,
+            request.access.describe(),
+            container.path.display()
+        ),
+        None => outln!(
+            out,
+            "Can {} {} {}?\n",
+            request.subject.name,
+            request.access.describe(),
+            request.path.display()
+        ),
+    }
     let width = report
         .findings
         .iter()
@@ -101,6 +119,23 @@ fn main() -> ExitCode {
     );
     let _ = std::io::stdout().write_all(out.as_bytes());
     status
+}
+
+fn build_request(cli: &Cli) -> Result<Request, Box<dyn std::error::Error>> {
+    if let Some(name) = &cli.container {
+        return Ok(resolve_container(&ContainerQuery {
+            engine: cli.engine.clone(),
+            name: name.clone(),
+            path: cli.path.clone(),
+            access: cli.access,
+            user: cli.user.clone(),
+        })?);
+    }
+    let subject = match &cli.user {
+        Some(spec) => Subject::lookup(spec)?,
+        None => Subject::current(),
+    };
+    Ok(Request::new(&cli.path, cli.access, subject))
 }
 
 fn conclude(out: &mut String, report: &Report, request: &Request, paint: &Paint) -> ExitCode {
@@ -160,7 +195,7 @@ fn conclude(out: &mut String, report: &Report, request: &Request, paint: &Paint)
             outln!(
                 out,
                 "No layer denies this access. This was not confirmed against the kernel\n\
-                 because {} is not the user running denied.\n",
+                 because the check did not run as {}.\n",
                 request.subject.name
             );
             ExitCode::SUCCESS

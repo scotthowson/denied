@@ -25,7 +25,7 @@ impl Check for Dac {
 
     fn run(&self, request: &Request) -> Outcome {
         let subject = &request.subject;
-        let steps = prefixes(&request.path);
+        let steps = prefixes(&request.path, &request.boundary);
         let mut evidence = Vec::new();
 
         for (i, path) in steps.iter().enumerate() {
@@ -102,9 +102,13 @@ fn unreadable(path: &Path, error: &std::io::Error) -> Outcome {
     }
 }
 
-/// `/`, `/a`, `/a/b` for `/a/b`.
-fn prefixes(path: &Path) -> Vec<PathBuf> {
-    let mut all: Vec<PathBuf> = path.ancestors().map(Path::to_path_buf).collect();
+/// `/`, `/a`, `/a/b` for `/a/b`, leaving out anything above `boundary`.
+fn prefixes(path: &Path, boundary: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = path
+        .ancestors()
+        .filter(|p| p.starts_with(boundary))
+        .map(Path::to_path_buf)
+        .collect();
     all.reverse();
     all
 }
@@ -151,7 +155,10 @@ impl Facts {
 /// Which rule decided the access.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Class {
+    /// CAP_DAC_OVERRIDE.
     Root,
+    /// CAP_DAC_READ_SEARCH.
+    ReadSearch,
     Owner,
     AclUser,
     Group(u32),
@@ -192,7 +199,12 @@ impl Decision {
     fn describe(&self) -> String {
         let granted = perm_string(self.granted);
         let who = match &self.class {
-            Class::Root => return format!("root bypasses permission bits, giving {granted}"),
+            Class::Root => {
+                return format!("CAP_DAC_OVERRIDE bypasses permission bits, giving {granted}");
+            }
+            Class::ReadSearch => {
+                return format!("CAP_DAC_READ_SEARCH bypasses read checks, giving {granted}");
+            }
             Class::Owner => "the owner class".to_string(),
             Class::AclUser => "this user's ACL entry".to_string(),
             Class::Group(gid) => format!("group {}", group_name(*gid)),
@@ -212,12 +224,27 @@ impl Decision {
 
 /// The kernel's owner / ACL / group / other decision for one file.
 pub(crate) fn evaluate(subject: &Subject, facts: &Facts, want: u8) -> Decision {
-    if subject.uid == 0 {
-        // CAP_DAC_OVERRIDE: read and write always; execute needs a directory
-        // or at least one execute bit somewhere in the mode.
+    let privilege = &subject.privilege;
+    let privileged = privilege.covers(facts.uid, facts.gid);
+    if privileged && privilege.dac_override {
+        // Read and write always; execute needs a directory or at least one
+        // execute bit somewhere in the mode.
         let exec = facts.is_dir || facts.mode & 0o111 != 0;
         return Decision::new(Class::Root, R | W | if exec { X } else { 0 });
     }
+    let decision = classify(subject, facts, want);
+    if privileged && privilege.dac_read_search && !decision.allowed(want) {
+        let bypass = R | if facts.is_dir { X } else { 0 };
+        let combined = Decision::new(Class::ReadSearch, decision.granted | bypass);
+        if combined.allowed(want) {
+            return combined;
+        }
+    }
+    decision
+}
+
+/// The owner / ACL / group / other decision, ignoring capabilities.
+fn classify(subject: &Subject, facts: &Facts, want: u8) -> Decision {
     if subject.uid == facts.uid {
         return Decision::new(Class::Owner, facts.class_bits(6));
     }
@@ -269,7 +296,7 @@ pub(crate) fn evaluate(subject: &Subject, facts: &Facts, want: u8) -> Decision {
 /// The least invasive change that would let this step succeed.
 fn suggest(subject: &Subject, facts: &Facts, path: &Path, want: u8, decision: &Decision) -> String {
     let quoted = shell_quote(path);
-    let user = &subject.name;
+    let user = &subject.acl_name();
     let letters = perm_letters(want);
 
     if decision.class == Class::Root {
@@ -287,6 +314,9 @@ fn suggest(subject: &Subject, facts: &Facts, path: &Path, want: u8, decision: &D
     }
 
     let grant = format!("sudo setfacl -m u:{user}:{letters} {quoted}");
+    if subject.in_container {
+        return suggest_for_container(subject, facts, want, &grant);
+    }
     let group_bits = match &facts.acl {
         Some(acl) => acl.group_obj & acl.mask.unwrap_or(7),
         None => facts.class_bits(3),
@@ -303,9 +333,37 @@ fn suggest(subject: &Subject, facts: &Facts, path: &Path, want: u8, decision: &D
     format!("Grant only this user the access:\n{grant}")
 }
 
+/// Fixes for a container are made on the host or in the container's
+/// configuration; host user management does not apply to its processes.
+fn suggest_for_container(subject: &Subject, facts: &Facts, want: u8, grant: &str) -> String {
+    let on_host = format!("Grant the container's user the access on the host:\n{grant}");
+    let group_bits = match &facts.acl {
+        Some(acl) => acl.group_obj & acl.mask.unwrap_or(7),
+        None => facts.class_bits(3),
+    };
+    // Host IDs only mean the same thing inside when there is no remapping.
+    if subject.privilege.scope.is_some() {
+        return on_host;
+    }
+    if !subject.in_group(facts.gid) && group_bits & want == want {
+        return format!(
+            "Group {} (gid {gid}) already has the access. Give it to the container with \
+             --group-add {gid} (compose: group_add: [\"{gid}\"]) and recreate it.\n\
+             Or grant only the container's user on the host:\n{grant}",
+            group_name(facts.gid),
+            gid = facts.gid
+        );
+    }
+    format!(
+        "{on_host}\nOr run the container as the owner with --user {}:{} (compose: user:).",
+        facts.uid, facts.gid
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subject::Privilege;
 
     fn subject(uid: u32, gid: u32, groups: &[u32]) -> Subject {
         Subject {
@@ -313,7 +371,13 @@ mod tests {
             gid,
             groups: groups.to_vec(),
             name: "test".into(),
+            privilege: if uid == 0 {
+                Privilege::host_root()
+            } else {
+                Privilege::default()
+            },
             is_current: false,
+            in_container: false,
             notes: Vec::new(),
         }
     }
@@ -403,8 +467,47 @@ mod tests {
     }
 
     #[test]
+    fn root_without_capabilities_is_an_ordinary_user() {
+        let mut root = subject(0, 0, &[]);
+        root.privilege = Privilege::default();
+        let d = evaluate(&root, &file(1000, 1000, 0o600), R);
+        assert_eq!(d.class, Class::Other);
+        assert!(!d.allowed(R));
+    }
+
+    #[test]
+    fn namespaced_root_only_bypasses_mapped_owners() {
+        use crate::idmap::IdMap;
+        let map = IdMap::parse("0 100000 65536").unwrap();
+        let mut root = subject(100000, 100000, &[]);
+        root.privilege = Privilege {
+            dac_override: true,
+            dac_read_search: false,
+            scope: Some((map.clone(), map)),
+        };
+        assert!(evaluate(&root, &file(100500, 100500, 0o600), R).allowed(R));
+        assert!(!evaluate(&root, &file(1000, 1000, 0o600), R).allowed(R));
+    }
+
+    #[test]
+    fn read_search_grants_read_and_traversal_but_not_write() {
+        let mut backup = subject(1000, 1000, &[]);
+        backup.privilege.dac_read_search = true;
+        let d = evaluate(&backup, &file(0, 0, 0o600), R);
+        assert_eq!(d.class, Class::ReadSearch);
+        assert!(d.allowed(R));
+        assert!(!evaluate(&backup, &file(0, 0, 0o600), W).allowed(W));
+    }
+
+    #[test]
+    fn boundary_trims_the_walk() {
+        let p = prefixes(Path::new("/mnt/media/a"), Path::new("/mnt/media"));
+        assert_eq!(p, [Path::new("/mnt/media"), Path::new("/mnt/media/a")]);
+    }
+
+    #[test]
     fn prefixes_run_from_root_to_target() {
-        let p: Vec<String> = prefixes(Path::new("/a/b"))
+        let p: Vec<String> = prefixes(Path::new("/a/b"), Path::new("/"))
             .iter()
             .map(|p| p.display().to_string())
             .collect();

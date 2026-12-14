@@ -2,6 +2,7 @@
 
 mod acl;
 mod attrs;
+mod container;
 mod dac;
 mod lsm;
 mod mount;
@@ -18,7 +19,16 @@ pub trait Check {
     fn run(&self, request: &Request) -> Outcome;
 }
 
-pub(crate) fn all() -> Vec<Box<dyn Check>> {
+pub(crate) fn all(request: &Request) -> Vec<Box<dyn Check>> {
+    let mut checks: Vec<Box<dyn Check>> = Vec::new();
+    if request.container.is_some() {
+        checks.push(Box::new(container::ContainerMapping));
+    }
+    checks.extend(host_checks());
+    checks
+}
+
+fn host_checks() -> Vec<Box<dyn Check>> {
     vec![
         Box::new(dac::Dac),
         Box::new(mount::MountOptions),

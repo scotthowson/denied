@@ -17,6 +17,8 @@ denied-core = { path = "crates/denied-core", version = "0.1.0" }
 clap = { version = "4", features = ["derive"] }
 rustix = { version = "1", features = ["fs", "process"] }
 uzers = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
 
 [profile.release]
