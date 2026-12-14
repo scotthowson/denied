@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+authors = ["Scott Howson"]
+description = "Explains why Linux said \"Permission denied\""
+keywords = ["permissions", "linux", "debugging", "selinux", "containers"]
+categories = ["command-line-utilities", "filesystem"]
+
+[workspace.dependencies]
+denied-core = { path = "crates/denied-core", version = "0.1.0" }
+clap = { version = "4", features = ["derive"] }
+rustix = { version = "1", features = ["fs", "process"] }
+uzers = "0.12"
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

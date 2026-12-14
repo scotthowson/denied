@@ -1,0 +1,21 @@
+[package]
+name = "denied"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "denied"
+path = "src/main.rs"
+
+[dependencies]
+denied-core.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
